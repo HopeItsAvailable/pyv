@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""pyv - Dead-simple Python virtual environment CLI powered by uv."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+__version__ = "0.1.0"
+
+VENV_DIRNAME = ".venv"
+UV_INSTALL_HINT = "curl -LsSf https://astral.sh/uv/install.sh | sh"
+
+NETWORK_ERROR_PATTERNS = (
+    "failed to fetch",
+    "error sending request",
+    "dns error",
+    "failed to lookup address",
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "could not resolve",
+    "no such host",
+    "network is unreachable",
+    "host is unreachable",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "connection closed",
+    "connection timed out",
+    "connect timeout",
+    "request timed out",
+    "timed out",
+    "tcp connect error",
+    "client error (connect)",
+    "failed to connect",
+    "connection error",
+    "no internet",
+    "not connected to the internet",
+)
+
+
+def is_windows_platform(platform: Optional[str] = None) -> bool:
+    """Return True if running on Windows (including MSYS/Git Bash/Cygwin)."""
+    plat = (platform if platform is not None else sys.platform).lower()
+    return plat.startswith("win") or plat in ("cygwin", "msys")
+
+
+def find_uv(
+    path_env: Optional[str] = None,
+    home_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """Locate the uv executable on PATH or in ~/.local/bin and ~/.cargo/bin."""
+    found = shutil.which("uv", path=path_env)
+    if found:
+        return found
+
+    home = home_dir if home_dir is not None else Path.home()
+    candidates = [
+        home / ".local" / "bin" / "uv",
+        home / ".local" / "bin" / "uv.exe",
+        home / ".cargo" / "bin" / "uv",
+        home / ".cargo" / "bin" / "uv.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and (
+            os.access(str(candidate), os.X_OK) or candidate.suffix.lower() == ".exe"
+        ):
+            return str(candidate)
+    return None
+
+
+def require_uv() -> Optional[str]:
+    """Return the path to uv, or print a 1-line install diagnostic and return None."""
+    uv_bin = find_uv()
+    if uv_bin is None:
+        print(
+            f"Error: 'uv' not found on PATH (also checked ~/.local/bin and ~/.cargo/bin). "
+            f"Install it with: {UV_INSTALL_HINT}",
+            file=sys.stderr,
+        )
+        return None
+    return uv_bin
+
+
+def find_venv_python(
+    venv_dir: Path,
+    platform: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve the Python executable inside a virtual environment across platforms."""
+    if is_windows_platform(platform):
+        candidates = (
+            venv_dir / "Scripts" / "python.exe",
+            venv_dir / "Scripts" / "python",
+            venv_dir / "bin" / "python",
+            venv_dir / "bin" / "python3",
+        )
+    else:
+        candidates = (
+            venv_dir / "bin" / "python",
+            venv_dir / "bin" / "python3",
+            venv_dir / "Scripts" / "python.exe",
+            venv_dir / "Scripts" / "python",
+        )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def find_venv_executable(
+    venv_dir: Path,
+    name: str,
+    platform: Optional[str] = None,
+) -> Optional[Path]:
+    """Locate an executable inside .venv/bin or .venv/Scripts."""
+    win = is_windows_platform(platform)
+    dirs = (
+        (venv_dir / "Scripts", venv_dir / "bin")
+        if win
+        else (venv_dir / "bin", venv_dir / "Scripts")
+    )
+    suffixes = ("", ".exe", ".cmd", ".bat") if win else ("", ".exe")
+
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        for suffix in suffixes:
+            candidate = directory / f"{name}{suffix}"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def is_network_error(output: str) -> bool:
+    """Return True if uv output indicates a network, DNS, or connection failure."""
+    lowered = output.lower()
+    return any(pattern in lowered for pattern in NETWORK_ERROR_PATTERNS)
+
+
+def build_venv_env(venv_dir: Path, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return a copy of the environment configured with .venv activated."""
+    env = dict(os.environ if base_env is None else base_env)
+    resolved_venv = venv_dir.resolve()
+    env["VIRTUAL_ENV"] = str(resolved_venv)
+    env.pop("PYTHONHOME", None)
+
+    bin_dirs = []
+    for sub in ("Scripts", "bin") if is_windows_platform() else ("bin", "Scripts"):
+        d = resolved_venv / sub
+        if d.is_dir():
+            bin_dirs.append(str(d))
+
+    if bin_dirs:
+        existing_path = env.get("PATH", "")
+        prefix = os.pathsep.join(bin_dirs)
+        env["PATH"] = f"{prefix}{os.pathsep}{existing_path}" if existing_path else prefix
+    return env
+
+
+def run_capture(cmd: Sequence[str]) -> Tuple[int, str, str]:
+    """Run a command and capture stdout and stderr as text."""
+    proc = subprocess.run(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def emit_captured(stdout: str, stderr: str) -> None:
+    """Write captured stdout/stderr to the current process streams."""
+    if stdout:
+        sys.stdout.write(stdout)
+        sys.stdout.flush()
+    if stderr:
+        sys.stderr.write(stderr)
+        sys.stderr.flush()
+
+
+def usage_text() -> str:
+    return (
+        f"pyv {__version__} - Dead-simple Python virtual environment CLI powered by uv\n"
+        "\n"
+        "Usage:\n"
+        "  pyv init [--python <ver>] [--force]\n"
+        "  pyv add [--offline] <pkg>...\n"
+        "  pyv run <target> [args...]\n"
+        "  pyv list\n"
+        "  pyv help [command]\n"
+        "  pyv --version\n"
+        "\n"
+        "Commands:\n"
+        "  init   Create .venv in the current directory using uv\n"
+        "  add    Install packages into .venv (auto-falls back to offline uv cache)\n"
+        "  run    Run a .py script or an executable from .venv without activation\n"
+        "  list   List installed packages in .venv\n"
+        "  help   Show this help message\n"
+    )
+
+
+def command_help(command: Optional[str] = None) -> int:
+    helps = {
+        "init": (
+            "Usage: pyv init [--python <ver>] [--force]\n\n"
+            "Create .venv in the current directory using 'uv venv'.\n"
+            "If .venv already exists and --force is not passed, exits 0 without changes.\n"
+        ),
+        "add": (
+            "Usage: pyv add [--offline] <pkg>...\n\n"
+            "Ensure .venv exists and install packages using 'uv pip install'.\n"
+            "Pass --offline to install directly from the local uv cache.\n"
+            "Otherwise, network/DNS failures automatically retry with --offline.\n"
+        ),
+        "run": (
+            "Usage: pyv run <target> [args...]\n\n"
+            "Run a .py file with .venv's Python or execute a tool from .venv/bin (or Scripts).\n"
+        ),
+        "list": (
+            "Usage: pyv list\n\n"
+            "List packages installed in the current directory's .venv.\n"
+        ),
+    }
+    if command and command in helps:
+        print(helps[command], end="")
+        return 0
+    if command:
+        print(f"Error: Unknown command '{command}'.\n", file=sys.stderr)
+        print(usage_text(), end="", file=sys.stderr)
+        return 2
+    print(usage_text(), end="")
+    return 0
+
+
+def create_venv(
+    uv_bin: str,
+    venv_dir: Path,
+    python_version: Optional[str] = None,
+    force: bool = False,
+) -> int:
+    """Invoke uv venv to create (or recreate) .venv."""
+    cmd = [uv_bin, "venv"]
+    if python_version:
+        cmd.extend(["--python", python_version])
+    if force:
+        cmd.append("--clear")
+    cmd.append(str(venv_dir))
+    proc = subprocess.run(cmd)
+    return proc.returncode
+
+
+def cmd_init(args: List[str], cwd: Path) -> int:
+    python_version: Optional[str] = None
+    force = False
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help"):
+            return command_help("init")
+        elif arg == "--force":
+            force = True
+            i += 1
+        elif arg == "--python":
+            if i + 1 >= len(args):
+                print("Error: --python requires a version argument.", file=sys.stderr)
+                return 2
+            python_version = args[i + 1]
+            i += 2
+        elif arg.startswith("--python="):
+            python_version = arg.split("=", 1)[1]
+            if not python_version:
+                print("Error: --python requires a version argument.", file=sys.stderr)
+                return 2
+            i += 1
+        else:
+            print(f"Error: Unknown option for 'init': {arg}", file=sys.stderr)
+            return 2
+
+    venv_dir = cwd / VENV_DIRNAME
+    if venv_dir.exists() and not force:
+        print(f"{VENV_DIRNAME} is already ready (use --force to recreate).")
+        return 0
+
+    uv_bin = require_uv()
+    if uv_bin is None:
+        return 127
+
+    rc = create_venv(uv_bin, venv_dir, python_version=python_version, force=force)
+    if rc == 0:
+        print(f"Created {VENV_DIRNAME} successfully.")
+    return rc
+
+
+def cmd_add(args: List[str], cwd: Path) -> int:
+    offline = False
+    packages: List[str] = []
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help") and not packages:
+            return command_help("add")
+        elif arg == "--offline":
+            offline = True
+            i += 1
+        elif arg == "--":
+            packages.extend(args[i + 1 :])
+            break
+        elif arg.startswith("-"):
+            print(f"Error: Unknown option for 'add': {arg}", file=sys.stderr)
+            return 2
+        else:
+            packages.append(arg)
+            i += 1
+
+    if not packages:
+        print("Error: 'pyv add' requires at least one package name.", file=sys.stderr)
+        print("Usage: pyv add [--offline] <pkg>...", file=sys.stderr)
+        return 2
+
+    uv_bin = require_uv()
+    if uv_bin is None:
+        return 127
+
+    venv_dir = cwd / VENV_DIRNAME
+    venv_python = find_venv_python(venv_dir)
+    if venv_python is None:
+        print(f"No {VENV_DIRNAME} found; creating it with uv...")
+        rc = create_venv(uv_bin, venv_dir)
+        if rc != 0:
+            return rc
+        venv_python = find_venv_python(venv_dir)
+        if venv_python is None:
+            print(
+                f"Error: Created {VENV_DIRNAME}, but could not locate its Python executable.",
+                file=sys.stderr,
+            )
+            return 1
+
+    base_cmd = [uv_bin, "pip", "install", "--python", str(venv_python)]
+
+    if offline:
+        rc, out, err = run_capture(base_cmd + ["--offline"] + packages)
+        emit_captured(out, err)
+        if rc == 0:
+            print("Installed from local uv cache (offline mode).")
+        else:
+            print(
+                "Error: Offline install from local uv cache failed.",
+                file=sys.stderr,
+            )
+        return rc
+
+    rc, out, err = run_capture(base_cmd + packages)
+    if rc == 0:
+        emit_captured(out, err)
+        return 0
+
+    combined_error = f"{out}\n{err}"
+    if is_network_error(combined_error):
+        print(
+            "Network error detected; retrying offline from local uv cache...",
+            file=sys.stderr,
+        )
+        off_rc, off_out, off_err = run_capture(base_cmd + ["--offline"] + packages)
+        emit_captured(off_out, off_err)
+        if off_rc == 0:
+            print("Installed from local uv cache (offline fallback).")
+            return 0
+        print(
+            "Error: Offline fallback from local uv cache also failed.",
+            file=sys.stderr,
+        )
+        return off_rc
+
+    emit_captured(out, err)
+    return rc
+
+
+def cmd_run(args: List[str], cwd: Path) -> int:
+    if not args:
+        print("Error: 'pyv run' requires a target script or command.", file=sys.stderr)
+        print("Usage: pyv run <target> [args...]", file=sys.stderr)
+        return 2
+
+    if args[0] in ("-h", "--help"):
+        return command_help("run")
+
+    target = args[0]
+    target_args = args[1:]
+
+    venv_dir = cwd / VENV_DIRNAME
+    venv_python = find_venv_python(venv_dir)
+    if venv_python is None:
+        print(
+            f"Error: No {VENV_DIRNAME} found in {cwd}. Run 'pyv init' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if target.lower().endswith(".py"):
+        cmd = [str(venv_python), target] + target_args
+    else:
+        exe = find_venv_executable(venv_dir, target)
+        if exe is None:
+            print(
+                f"Error: '{target}' not found in {VENV_DIRNAME} (checked bin/ and Scripts/).",
+                file=sys.stderr,
+            )
+            return 127
+        cmd = [str(exe)] + target_args
+
+    env = build_venv_env(venv_dir)
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
+    return proc.returncode
+
+
+def cmd_list(args: List[str], cwd: Path) -> int:
+    if args:
+        if args[0] in ("-h", "--help") and len(args) == 1:
+            return command_help("list")
+        print(f"Error: 'pyv list' does not accept arguments: {' '.join(args)}", file=sys.stderr)
+        return 2
+
+    venv_dir = cwd / VENV_DIRNAME
+    venv_python = find_venv_python(venv_dir)
+    if venv_python is None:
+        print(
+            f"Error: No {VENV_DIRNAME} found in {cwd}. Run 'pyv init' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    uv_bin = require_uv()
+    if uv_bin is None:
+        return 127
+
+    proc = subprocess.run([uv_bin, "pip", "list", "--python", str(venv_python)])
+    return proc.returncode
+
+
+def main(argv: Optional[Sequence[str]] = None, cwd: Optional[Path] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    workdir = Path.cwd() if cwd is None else cwd
+
+    if not args:
+        return command_help()
+
+    cmd = args[0]
+    rest = args[1:]
+
+    if cmd in ("-h", "--help"):
+        return command_help()
+    if cmd == "help":
+        return command_help(rest[0] if rest else None)
+    if cmd in ("-V", "--version"):
+        print(f"pyv {__version__}")
+        return 0
+    if cmd == "init":
+        return cmd_init(rest, workdir)
+    if cmd == "add":
+        return cmd_add(rest, workdir)
+    if cmd == "run":
+        return cmd_run(rest, workdir)
+    if cmd == "list":
+        return cmd_list(rest, workdir)
+
+    print(f"Error: Unknown command '{cmd}'.\n", file=sys.stderr)
+    print(usage_text(), end="", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
